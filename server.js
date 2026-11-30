@@ -5861,12 +5861,12 @@ app.post('/merge-agencies', async (req, res) => {
     const result = await prisma.$transaction(async (tx) => {
 
       // ── Step 1b: Verify main agency exists and is not already merged ──
-      const mainAgencies = await tx.$queryRaw`
+      const mainAgencies = await tx.$queryRawUnsafe(`
         SELECT id, agency_name, parent_id, is_deleted
         FROM master_agency
         WHERE id = ${mainAgencyId}
         LIMIT 1
-      `;
+      `);
 
       if (!mainAgencies || mainAgencies.length === 0) {
         throw new Error(`Main agency with id ${mainAgencyId} not found`);
@@ -5883,11 +5883,11 @@ app.post('/merge-agencies', async (req, res) => {
       }
 
       // ── Step 1c: Verify all duplicate agencies exist ─────────────
-      const mergeAgencies = await tx.$queryRaw`
+      const mergeAgencies = await tx.$queryRawUnsafe(`
         SELECT id, parent_id
         FROM master_agency
         WHERE id IN (${mergeIdsString})
-      `;
+      `);
 
       if (mergeAgencies.length !== mergeAgencyIds.length) {
         const foundIds = mergeAgencies.map((a) => Number(a.id));
@@ -5896,18 +5896,18 @@ app.post('/merge-agencies', async (req, res) => {
       }
 
       // ── Step 2: Update duplicate agencies' parent_id ─────────────
-      await tx.$executeRaw`
+      await tx.$queryRawUnsafe(`
         UPDATE master_agency
         SET parent_id = ${mainAgencyId}
         WHERE id IN (${mergeIdsString})
-      `;
+      `);
 
       // ── Step 3: Fetch ALL master_issuer_rating rows to be migrated ──
-      const ratingsToMigrate = await tx.$queryRaw`
+      const ratingsToMigrate = await tx.$queryRawUnsafe(`
         SELECT id, issuer_id, rating, watch, outlook, rating_date
         FROM master_issuer_rating
         WHERE agency_id IN (${mergeIdsString})
-      `;
+      `);
 
       if (!ratingsToMigrate || ratingsToMigrate.length === 0) {
         return {
@@ -5938,7 +5938,7 @@ app.post('/merge-agencies', async (req, res) => {
 
         // Step 5: Does an identical rating already exist under the main agency?
         //         "<=>" is MySQL's NULL-safe equality (works for NULL watch/outlook/rating_date)
-        const existingRating = await tx.$queryRaw`
+        const existingRating = await tx.$queryRawUnsafe(`
           SELECT id
           FROM master_issuer_rating
           WHERE issuer_id    =  ${issuerId}
@@ -5948,33 +5948,33 @@ app.post('/merge-agencies', async (req, res) => {
             AND outlook      <=> ${outlook}
             AND rating_date  <=> ${ratingDate}
           LIMIT 1
-        `;
+        `);
 
         if (existingRating && existingRating.length > 0) {
           // Duplicate exists — drop the old row
-          await tx.$executeRaw`
+          await tx.$queryRawUnsafe(`
             DELETE FROM master_issuer_rating
             WHERE id = ${ratingId}
-          `;
+          `);
           skippedDuplicates++;
         } else {
           // Step 6: Re-point the rating to the main agency
-          await tx.$executeRaw`
+          await tx.$queryRawUnsafe(`
             UPDATE master_issuer_rating
             SET agency_id = ${mainAgencyId}
             WHERE id = ${ratingId}
-          `;
+          `);
         }
       }
 
       // ── Step 8: Update master_issuer.is_updated for all affected ──
       if (affectedIssuerIds.length > 0) {
         const issuerIdsString = affectedIssuerIds.join(', ');
-        await tx.$executeRaw`
+        await tx.$queryRawUnsafe(`
           UPDATE master_issuer
           SET is_updated = true
           WHERE id IN (${issuerIdsString})
-        `;
+        `);
       }
 
       return {
