@@ -5820,6 +5820,110 @@ app.post('/merge-trustees', async (req, res) => {
   }
 });
 
+app.post('/reconcile-merged-trustee-mappings', async (req, res) => {
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+
+      // ── Step 1: find every issuer↔trustee link whose trustee is merged ──
+      const orphanMappings = await tx.$queryRaw`
+        SELECT
+          it.issuer_id,
+          it.trustee_id,
+          t.parent_id AS target_trustee_id
+        FROM issuer_trustee it
+        JOIN master_trustee t ON t.id = it.trustee_id
+        WHERE t.parent_id IS NOT NULL
+          AND t.parent_id <> 0
+          AND it.trustee_id <> t.parent_id  -- guard against corrupt self-parent rows
+      `;
+
+      if (!orphanMappings || orphanMappings.length === 0) {
+        return {
+          processedMappings: 0,
+          migratedMappings: 0,
+          skippedDuplicates: 0,
+          affectedTrustees: [],
+          updatedIssuers: []
+        };
+      }
+
+      const affectedIssuerIds  = new Set();
+      const affectedTrusteeIds = new Set();
+      let migratedMappings  = 0;
+      let skippedDuplicates = 0;
+
+      // ── Steps 2-4: per mapping, delete old edge; insert new if missing ──
+      for (const m of orphanMappings) {
+        const issuerId        = Number(m.issuer_id);
+        const oldTrusteeId    = Number(m.trustee_id);
+        const targetTrusteeId = Number(m.target_trustee_id);
+
+        affectedIssuerIds.add(issuerId);
+        affectedTrusteeIds.add(oldTrusteeId);
+
+        // 2. drop the stale edge
+        await tx.$executeRaw`
+          DELETE FROM issuer_trustee
+          WHERE issuer_id  = ${issuerId}
+            AND trustee_id = ${oldTrusteeId}
+        `;
+
+        // 3. does the correct edge already exist under the parent?
+        const existing = await tx.$queryRaw`
+          SELECT issuer_id, trustee_id
+          FROM issuer_trustee
+          WHERE issuer_id  = ${issuerId}
+            AND trustee_id = ${targetTrusteeId}
+          LIMIT 1
+        `;
+
+        if (existing && existing.length > 0) {
+          skippedDuplicates++;
+        } else {
+          // 4. create the correct edge
+          await tx.$executeRaw`
+            INSERT INTO issuer_trustee (issuer_id, trustee_id)
+            VALUES (${issuerId}, ${targetTrusteeId})
+          `;
+          migratedMappings++;
+        }
+      }
+
+      // ── Step 5: mark affected issuers as updated ────────────────────
+      if (affectedIssuerIds.size > 0) {
+        await tx.$executeRaw`
+          UPDATE master_issuer
+          SET is_updated = true
+          WHERE id IN (${Prisma.join([...affectedIssuerIds])})
+        `;
+      }
+
+      return {
+        processedMappings: orphanMappings.length,
+        migratedMappings,
+        skippedDuplicates,
+        affectedTrustees: [...affectedTrusteeIds],
+        updatedIssuers:   [...affectedIssuerIds]
+      };
+
+    }, { maxWait: 10000, timeout: 120000 });
+
+    return res.json({
+      success: true,
+      message: 'Merged-trustee mappings reconciled',
+      data: result
+    });
+
+  } catch (err) {
+    console.error('Reconcile merged trustee mappings error:', err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || 'Internal server error during reconciliation'
+    });
+  }
+});
+
+
 app.post('/merge-agencies', async (req, res) => {
   try {
     const { mainAgencyId, mergeAgencyIds: rawMergeAgencyIds } = req.body;
