@@ -6611,6 +6611,109 @@ app.post('/merge-registrars', async (req, res) => {
   }
 });
 
+app.post('/reconcile-merged-registrar-mappings', async (req, res) => {
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+
+      // ── Step 1: find every issuer↔registrar link whose registrar is merged ──
+      const orphanMappings = await tx.$queryRaw`
+        SELECT
+          ir.issuer_id,
+          ir.registrar_id,
+          r.parent_id AS target_registrar_id
+        FROM issuer_registrar ir
+        JOIN master_registrar r ON r.id = ir.registrar_id
+        WHERE r.parent_id IS NOT NULL
+          AND r.parent_id <> 0
+          AND ir.registrar_id <> r.parent_id  -- guard against self-parent rows
+      `;
+
+      if (!orphanMappings || orphanMappings.length === 0) {
+        return {
+          processedMappings: 0,
+          migratedMappings: 0,
+          skippedDuplicates: 0,
+          affectedRegistrars: [],
+          updatedIssuers: []
+        };
+      }
+
+      const affectedIssuerIds    = new Set();
+      const affectedRegistrarIds = new Set();
+      let migratedMappings  = 0;
+      let skippedDuplicates = 0;
+
+      // ── Steps 2-4: per mapping, delete old edge; insert new if missing ──
+      for (const m of orphanMappings) {
+        const issuerId          = Number(m.issuer_id);
+        const oldRegistrarId    = Number(m.registrar_id);
+        const targetRegistrarId = Number(m.target_registrar_id);
+
+        affectedIssuerIds.add(issuerId);
+        affectedRegistrarIds.add(oldRegistrarId);
+
+        // 2. drop the stale edge
+        await tx.$executeRaw`
+          DELETE FROM issuer_registrar
+          WHERE issuer_id    = ${issuerId}
+            AND registrar_id = ${oldRegistrarId}
+        `;
+
+        // 3. does the correct edge already exist under the parent?
+        const existing = await tx.$queryRaw`
+          SELECT issuer_id, registrar_id
+          FROM issuer_registrar
+          WHERE issuer_id    = ${issuerId}
+            AND registrar_id = ${targetRegistrarId}
+          LIMIT 1
+        `;
+
+        if (existing && existing.length > 0) {
+          skippedDuplicates++;
+        } else {
+          // 4. create the correct edge
+          await tx.$executeRaw`
+            INSERT INTO issuer_registrar (issuer_id, registrar_id)
+            VALUES (${issuerId}, ${targetRegistrarId})
+          `;
+          migratedMappings++;
+        }
+      }
+
+      // ── Step 5: mark affected issuers as updated ────────────────────
+      if (affectedIssuerIds.size > 0) {
+        await tx.$executeRaw`
+          UPDATE master_issuer
+          SET is_updated = true
+          WHERE id IN (${Prisma.join([...affectedIssuerIds])})
+        `;
+      }
+
+      return {
+        processedMappings: orphanMappings.length,
+        migratedMappings,
+        skippedDuplicates,
+        affectedRegistrars: [...affectedRegistrarIds],
+        updatedIssuers:     [...affectedIssuerIds]
+      };
+
+    }, { maxWait: 10000, timeout: 120000 });
+
+    return res.json({
+      success: true,
+      message: 'Merged-registrar mappings reconciled',
+      data: result
+    });
+
+  } catch (err) {
+    console.error('Reconcile merged registrar mappings error:', err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || 'Internal server error during reconciliation'
+    });
+  }
+});
+
 
 //updated Dashoard APIs DONE
 
