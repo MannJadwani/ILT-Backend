@@ -1141,6 +1141,18 @@ app.post('/uploadIsinReIssuanceDetails', async (req, res) => {
   }
 });
 //FIFTH
+/* ─────────────────────────────────────────────────────────────
+   POST /uploadCreditRatings
+   Body: parseCreditRatings(...)
+
+   Changes vs. original:
+     1. Load master_agency.parent_id in the initial query so a
+        fuzzy match on a merged child resolves to the root.
+     2. Never delete a root agency that has merged children — the
+        orphan-cleanup step would otherwise wipe out merge targets.
+     3. Never delete a merged child agency — it must stay in place
+        so future uploads of the same name still resolve to root.
+   ───────────────────────────────────────────────────────────── */
 app.post('/uploadCreditRatings', async (req, res) => {
   const REQ_ID = `REQ-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
   const TAG = `uploadCreditRatings:${REQ_ID}`;
@@ -1206,13 +1218,37 @@ app.post('/uploadCreditRatings', async (req, res) => {
     logInfo(TAG, `STEP 2 DONE: ${byIsin.size} distinct ISIN(s) to process`);
 
     /* ------------------------------------------------------------------ */
-    /* STEP 3 — Load existing master_agency for fuzzy matching             */
+    /* STEP 3 — Load existing master_agency (incl. parent_id) for matching */
     /* ------------------------------------------------------------------ */
     logInfo(TAG, 'STEP 3: Loading existing master_agency');
     const agencyRows = await prisma.$queryRawUnsafe(
-      `SELECT id, agency_name AS name FROM master_agency`
+      `SELECT id, agency_name AS name, parent_id
+       FROM master_agency`
     );
-    let agencyCache = agencyRows.map(r => ({ id: Number(r.id), name: r.name }));
+    let agencyCache = agencyRows.map((r) => ({
+      id: Number(r.id),
+      name: r.name,
+      parent_id: Number(r.parent_id) || 0,
+    }));
+
+    /* O(1) lookup for parent-chain walking */
+    const agencyById = new Map(agencyCache.map((a) => [a.id, a]));
+
+    /* ─── Walk parent_id chain up to the root (in-memory, no DB) ─── */
+    const resolveRootAgency = (id) => {
+      let cursor = Number(id);
+      const visited = new Set();
+      while (!visited.has(cursor)) {
+        visited.add(cursor);
+        const row = agencyById.get(cursor);
+        if (!row) return cursor;               // unknown id — return as-is
+        const pid = Number(row.parent_id) || 0;
+        if (pid === 0) return cursor;          // reached root
+        cursor = pid;
+      }
+      return cursor;                           // cycle guard
+    };
+
     logInfo(TAG, `STEP 3 DONE: ${agencyCache.length} existing agencies`);
 
     const results = [];
@@ -1220,6 +1256,8 @@ app.post('/uploadCreditRatings', async (req, res) => {
     let totalInsertedRatings = 0;
     let totalDeletedAgencies = 0;
     let totalCreatedAgencies = 0;
+    let totalFuzzyMatchedAgencies = 0;
+    let totalResolvedToParentAgencies = 0;
 
     /* ------------------------------------------------------------------ */
     /* STEP 4 — Process each ISIN group in its own transaction             */
@@ -1237,7 +1275,7 @@ app.post('/uploadCreditRatings', async (req, res) => {
 
         const txResult = await prisma.$transaction(async (tx) => {
           /* ---------------------------------------------------------- */
-          /* 4a. Resolve isin_re_issuance.isin_id                                */
+          /* 4a. Resolve isin_re_issuance.isin_id                       */
           /* ---------------------------------------------------------- */
           const issuerRow = await tx.$queryRawUnsafe(
             `SELECT isin_id FROM isin_re_issuance WHERE isin = ? ORDER BY id DESC LIMIT 1`,
@@ -1251,20 +1289,20 @@ app.post('/uploadCreditRatings', async (req, res) => {
           logInfo(isinTag, `  → isin_re_issuance.isin_id=${masterIssuerId}`);
 
           /* ---------------------------------------------------------- */
-          /* 4b. Snapshot old ratings for this issuer                    */
+          /* 4b. Snapshot old ratings for this issuer                   */
           /* ---------------------------------------------------------- */
           const oldRatings = await tx.$queryRawUnsafe(
             `SELECT id, agency_id FROM master_issuer_rating WHERE issuer_id = ?`,
             masterIssuerId
           );
-          const oldRatingIds = oldRatings.map(r => Number(r.id));
-          const oldAgencyIds = [...new Set(oldRatings.map(r => Number(r.agency_id)))];
+          const oldRatingIds = oldRatings.map((r) => Number(r.id));
+          const oldAgencyIds = [...new Set(oldRatings.map((r) => Number(r.agency_id)))];
 
           logInfo(isinTag,
             `  → Found ${oldRatingIds.length} old rating(s); ${oldAgencyIds.length} distinct agency id(s)`);
 
           /* ---------------------------------------------------------- */
-          /* 4c. DELETE old ratings for this issuer                      */
+          /* 4c. DELETE old ratings for this issuer                     */
           /* ---------------------------------------------------------- */
           if (oldRatingIds.length > 0) {
             await tx.$executeRawUnsafe(
@@ -1275,7 +1313,7 @@ app.post('/uploadCreditRatings', async (req, res) => {
           }
 
           /* ---------------------------------------------------------- */
-          /* 4d. INSERT the new ratings from the input group             */
+          /* 4d. INSERT the new ratings from the input group            */
           /* ---------------------------------------------------------- */
           const inserted = [];
           const usedAgencyIdsThisGroup = new Set();
@@ -1291,12 +1329,25 @@ app.post('/uploadCreditRatings', async (req, res) => {
             let agencyId;
             let createdNewAgency = false;
             let matchScore = null;
+            let fuzzyMatched = false;
+            let resolvedToParent = false;
 
             if (match) {
-              agencyId = Number(match.entity.id);
+              const rawMatchedId = Number(match.entity.id);
+              const rootId = resolveRootAgency(rawMatchedId);
+
+              agencyId = rootId;
               matchScore = match.score;
-              logDebug(isinTag,
-                `  → Reusing master_agency id=${agencyId} (score=${matchScore.toFixed(4)}) for "${it.agency}"`);
+              fuzzyMatched = true;
+              if (rootId !== rawMatchedId) resolvedToParent = true;
+
+              if (resolvedToParent) {
+                logInfo(isinTag,
+                  `  → Reusing master_agency id=${agencyId} (matched=${rawMatchedId}, resolved-to-parent) for "${it.agency}"`);
+              } else {
+                logDebug(isinTag,
+                  `  → Reusing master_agency id=${agencyId} (score=${matchScore.toFixed(4)}) for "${it.agency}"`);
+              }
             } else {
               logDebug(isinTag, `  → INSERT master_agency for "${it.agency}"`);
               try {
@@ -1309,17 +1360,35 @@ app.post('/uploadCreditRatings', async (req, res) => {
                 );
                 agencyId = Number(id);
                 createdNewAgency = true;
-                agencyCache.push({ id: agencyId, name: it.agency });
+
+                const newEntry = { id: agencyId, name: it.agency, parent_id: 0 };
+                agencyCache.push(newEntry);
+                agencyById.set(agencyId, newEntry);
+
                 logInfo(isinTag, `    → Created master_agency id=${agencyId}`);
               } catch (insertErr) {
                 logWarn(isinTag,
                   `    INSERT master_agency failed (${insertErr.message}) — re-querying`);
                 const rows = await tx.$queryRawUnsafe(
-                  `SELECT id, agency_name AS name FROM master_agency WHERE agency_name = ? LIMIT 1`,
+                  `SELECT id, agency_name AS name, parent_id FROM master_agency WHERE agency_name = ? LIMIT 1`,
                   it.agency
                 );
                 if (rows && rows.length > 0) {
-                  agencyId = Number(rows[0].id);
+                  const rawId = Number(rows[0].id);
+                  agencyId = resolveRootAgency(rawId);
+                  if (agencyId !== rawId) resolvedToParent = true;
+
+                  /* Ensure cache knows about it (covers the race case) */
+                  if (!agencyById.has(rawId)) {
+                    const entry = {
+                      id: rawId,
+                      name: rows[0].name,
+                      parent_id: Number(rows[0].parent_id) || 0,
+                    };
+                    agencyCache.push(entry);
+                    agencyById.set(rawId, entry);
+                  }
+
                   logInfo(isinTag, `    → Recovered agency id=${agencyId}`);
                 } else {
                   throw insertErr;
@@ -1352,23 +1421,52 @@ app.post('/uploadCreditRatings', async (req, res) => {
               agencyId,
               ratingId: Number(ratingId),
               createdNewAgency,
+              fuzzyMatched,
+              resolvedToParent,
               matchScore,
             });
           }
 
           /* ---------------------------------------------------------- */
           /* 4e. Cleanup orphan agencies from the old ratings            */
-          /*     (agency no longer referenced by ANY rating anywhere)     */
+          /*                                                             */
+          /*     SAFETY: never delete an agency that is:                 */
+          /*       - referenced by any master_issuer_rating anywhere     */
+          /*       - the parent of any other agency (merge target)       */
+          /*       - itself a merged child (parent_id != 0)              */
           /* ---------------------------------------------------------- */
           const orphanAgenciesDeleted = [];
           for (const aid of oldAgencyIds) {
             if (usedAgencyIdsThisGroup.has(aid)) continue;
 
+            /* Still referenced by any rating anywhere? */
             const ref = await tx.$queryRawUnsafe(
               `SELECT 1 AS found FROM master_issuer_rating WHERE agency_id = ? LIMIT 1`,
               aid
             );
             if (ref && ref.length > 0) continue;
+
+            /* Is it the root of a merge (has children)? */
+            const hasChildren = await tx.$queryRawUnsafe(
+              `SELECT 1 AS found FROM master_agency WHERE parent_id = ? LIMIT 1`,
+              aid
+            );
+            if (hasChildren && hasChildren.length > 0) {
+              logInfo(isinTag,
+                `  → SKIP deleting master_agency id=${aid} — it is the root of a merge (has children)`);
+              continue;
+            }
+
+            /* Is it itself a merged child? */
+            const childRow = await tx.$queryRawUnsafe(
+              `SELECT parent_id FROM master_agency WHERE id = ? LIMIT 1`,
+              aid
+            );
+            if (childRow && childRow.length > 0 && Number(childRow[0].parent_id) !== 0) {
+              logInfo(isinTag,
+                `  → SKIP deleting master_agency id=${aid} — it is a merged child`);
+              continue;
+            }
 
             await tx.$executeRawUnsafe(
               `DELETE FROM master_agency WHERE id = ?`,
@@ -1386,17 +1484,21 @@ app.post('/uploadCreditRatings', async (req, res) => {
           };
         });
 
-        /* Remove deleted orphan agencies from the in-memory cache */
+        /* Keep the in-memory caches in sync */
         if (txResult.orphanAgenciesDeleted.length > 0) {
-          agencyCache = agencyCache.filter(
-            a => !txResult.orphanAgenciesDeleted.includes(a.id)
-          );
+          const deletedSet = new Set(txResult.orphanAgenciesDeleted);
+          agencyCache = agencyCache.filter((a) => !deletedSet.has(a.id));
+          for (const id of txResult.orphanAgenciesDeleted) {
+            agencyById.delete(id);
+          }
         }
 
         totalDeletedRatings += txResult.deletedRatingIds.length;
         totalInsertedRatings += txResult.inserted.length;
         totalDeletedAgencies += txResult.orphanAgenciesDeleted.length;
-        totalCreatedAgencies += txResult.inserted.filter(r => r.createdNewAgency).length;
+        totalCreatedAgencies += txResult.inserted.filter((r) => r.createdNewAgency).length;
+        totalFuzzyMatchedAgencies += txResult.inserted.filter((r) => r.fuzzyMatched).length;
+        totalResolvedToParentAgencies += txResult.inserted.filter((r) => r.resolvedToParent).length;
 
         logInfo(isinTag,
           `COMMIT (${Date.now() - txStart} ms) — ` +
@@ -1410,13 +1512,15 @@ app.post('/uploadCreditRatings', async (req, res) => {
           issuerId: txResult.masterIssuerId,
           deletedRatingCount: txResult.deletedRatingIds.length,
           deletedOrphanAgencyCount: txResult.orphanAgenciesDeleted.length,
-          ratings: txResult.inserted.map(r => ({
+          ratings: txResult.inserted.map((r) => ({
             agency: r.agency,
             rating: r.rating,
             outlook: r.outlook,
             agencyId: r.agencyId,
             ratingId: r.ratingId,
             createdNewAgency: r.createdNewAgency,
+            fuzzyMatched: r.fuzzyMatched,
+            resolvedToParent: r.resolvedToParent,
             matchScore: r.matchScore,
           })),
         });
@@ -1433,22 +1537,24 @@ app.post('/uploadCreditRatings', async (req, res) => {
     /* ------------------------------------------------------------------ */
     /* Summary                                                             */
     /* ------------------------------------------------------------------ */
-    const replaced = results.filter(r => r.status === 'replaced').length;
-    const errored = results.filter(r => r.status === 'error').length;
+    const replaced = results.filter((r) => r.status === 'replaced').length;
+    const errored = results.filter((r) => r.status === 'error').length;
 
     logInfo(TAG, '──────── SUMMARY ────────');
-    logInfo(TAG, `  received               : ${items.length}`);
-    logInfo(TAG, `  valid unique           : ${validItems.length}`);
-    logInfo(TAG, `  in-body duplicates     : ${inRequestBodyDupCount}`);
-    logInfo(TAG, `  invalid                : ${invalidCount}`);
-    logInfo(TAG, `  distinct ISINs         : ${byIsin.size}`);
-    logInfo(TAG, `  ISINs replaced         : ${replaced}`);
-    logInfo(TAG, `  ISINs errored          : ${errored}`);
-    logInfo(TAG, `  total ratings deleted  : ${totalDeletedRatings}`);
-    logInfo(TAG, `  total ratings inserted : ${totalInsertedRatings}`);
-    logInfo(TAG, `  orphan agencies deleted: ${totalDeletedAgencies}`);
-    logInfo(TAG, `  new agencies created   : ${totalCreatedAgencies}`);
-    logInfo(TAG, `  duration               : ${Date.now() - startedAt} ms`);
+    logInfo(TAG, `  received                     : ${items.length}`);
+    logInfo(TAG, `  valid unique                 : ${validItems.length}`);
+    logInfo(TAG, `  in-body duplicates           : ${inRequestBodyDupCount}`);
+    logInfo(TAG, `  invalid                      : ${invalidCount}`);
+    logInfo(TAG, `  distinct ISINs               : ${byIsin.size}`);
+    logInfo(TAG, `  ISINs replaced               : ${replaced}`);
+    logInfo(TAG, `  ISINs errored                : ${errored}`);
+    logInfo(TAG, `  total ratings deleted        : ${totalDeletedRatings}`);
+    logInfo(TAG, `  total ratings inserted       : ${totalInsertedRatings}`);
+    logInfo(TAG, `  orphan agencies deleted      : ${totalDeletedAgencies}`);
+    logInfo(TAG, `  new agencies created         : ${totalCreatedAgencies}`);
+    logInfo(TAG, `  fuzzy-matched agencies used  : ${totalFuzzyMatchedAgencies}`);
+    logInfo(TAG, `  resolved-to-parent agencies  : ${totalResolvedToParentAgencies}`);
+    logInfo(TAG, `  duration                     : ${Date.now() - startedAt} ms`);
     logInfo(TAG, '◀ Request completed');
 
     res.json({
@@ -1464,6 +1570,8 @@ app.post('/uploadCreditRatings', async (req, res) => {
       totalInsertedRatings,
       orphanAgenciesDeleted: totalDeletedAgencies,
       newAgenciesCreated: totalCreatedAgencies,
+      fuzzyMatchedAgencies: totalFuzzyMatchedAgencies,
+      resolvedToParentAgencies: totalResolvedToParentAgencies,
       durationMs: Date.now() - startedAt,
       results,
     });
@@ -1802,7 +1910,21 @@ app.post('/uploadCreditRatings', async (req, res) => {
 const isFilledString = (v) => typeof v === 'string' && v.trim().length > 0;
 const toPlainId = (v) => (typeof v === 'bigint' ? Number(v) : v);
 //SECOND
+/* ─────────────────────────────────────────────────────────────
+   POST /upload-arrangers
+   Body: [{ isin, arranger }, ...]
+
+   Changes vs. original:
+     1. Resolve parent_id chain → new uploads re-attach to root
+        arranger, never to a merged (child) arranger.
+     2. Fuzzy-match arrangers before inserting new ones.
+     3. Update in-memory existingArrangers when a new one is
+        created so the rest of this request can fuzzy-match it.
+   ───────────────────────────────────────────────────────────── */
+   //SECOND
 app.post('/upload-arrangers', async (req, res) => {
+  const ARRANGER_FUZZY_THRESHOLD = 0.85;
+
   try {
     const items = req.body;
 
@@ -1820,7 +1942,9 @@ app.post('/upload-arrangers', async (req, res) => {
       alreadyExists: 0,
       skippedNull: 0,
       errors: 0,
-      newArrangersCreated: 0
+      newArrangersCreated: 0,
+      fuzzyMatchedArrangers: 0,
+      resolvedToParentArranger: 0
     };
 
     const isinCache = new Map();
@@ -1828,17 +1952,61 @@ app.post('/upload-arrangers', async (req, res) => {
     const seenIsins = new Set();
     const seenArrangers = new Map();
 
+    /* ─── Load existing arrangers once for fuzzy matching ────── */
+    const existingArrangers = await prisma.$queryRawUnsafe(
+      `SELECT id, short_name, arranger_name, parent_id
+       FROM master_arranger`
+    );
+
+    /* ─── Helper: walk parent_id chain up to root ────────────── */
+    const resolveRootArranger = async (tx, startId, startParentId) => {
+      let cursorId = Number(startId);
+      let parentId = Number(startParentId) || 0;
+      const visited = new Set();
+
+      while (parentId !== 0 && !visited.has(parentId)) {
+        visited.add(parentId);
+        const p = await tx.$queryRawUnsafe(
+          `SELECT id, parent_id FROM master_arranger WHERE id = ? LIMIT 1`,
+          parentId
+        );
+        if (!p.length) break;
+        cursorId = Number(p[0].id);
+        parentId = Number(p[0].parent_id) || 0;
+      }
+      return cursorId;
+    };
+
+    /* ─── Helper: fuzzy-match against loaded arranger list ───── */
+    const findBestArrangerMatch = (name) => {
+      let best = null;
+      let bestScore = 0;
+      for (const a of existingArrangers) {
+        const score = Math.max(
+          nameSimilarity(name, a.short_name),
+          nameSimilarity(name, a.arranger_name)
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          best = a;
+        }
+      }
+      return bestScore >= ARRANGER_FUZZY_THRESHOLD
+        ? { arranger: best, score: bestScore }
+        : null;
+    };
+
+    /* ─── Per-item loop ──────────────────────────────────────── */
     for (let index = 0; index < items.length; index++) {
       await delay(20);
-      const item = items[index] && typeof items[index] === 'object' ? items[index] : {};
+      const item =
+        items[index] && typeof items[index] === 'object' ? items[index] : {};
       const rawIsin = item.isin;
       const rawArranger = item.arranger;
-      console.log('processing index: ',index);
-      
+      console.log('processing index: ', index);
 
       await prisma.$transaction(async (tx) => {
-
-        // ─── Step 1: null / empty check ─────────────────────────────
+        /* ─── Step 1: null / empty check ─────────────────────── */
         if (!isFilledString(rawIsin) || !isFilledString(rawArranger)) {
           counters.skippedNull++;
           results.push({
@@ -1848,7 +2016,7 @@ app.post('/upload-arrangers', async (req, res) => {
             status: 'skipped',
             reason: 'Skipped insertion due to null/empty isin or arranger'
           });
-          return;                 // ← was `continue;`
+          return;
         }
 
         const isin = rawIsin.trim().toUpperCase();
@@ -1859,7 +2027,7 @@ app.post('/upload-arrangers', async (req, res) => {
         seenArrangers.set(arrangerKey, arrangerName);
 
         try {
-          // ─── Step 2: resolve issuer_id ────────────────────────────
+          /* ─── Step 2: resolve issuer_id ────────────────────── */
           let issuerId;
           if (isinCache.has(isin)) {
             issuerId = isinCache.get(isin);
@@ -1883,45 +2051,81 @@ app.post('/upload-arrangers', async (req, res) => {
               status: 'error',
               reason: `No issuer found for ISIN ${isin}`
             });
-            return;               // ← was `continue;`
+            return;
           }
 
-          // ─── Step 3: resolve arranger_id, create if missing ───────
+          /* ─── Step 3: resolve arranger_id ──────────────────── */
           let arrangerId;
           let arrangerCreated = false;
+          let fuzzyMatched = false;
+          let resolvedToParent = false;
 
           if (arrangerCache.has(arrangerKey)) {
             arrangerId = arrangerCache.get(arrangerKey);
           } else {
-            const arrangerRows = await tx.$queryRawUnsafe(
-              `SELECT id FROM master_arranger
+            /* 3a: exact match on short_name OR arranger_name */
+            const exactRows = await tx.$queryRawUnsafe(
+              `SELECT id, parent_id FROM master_arranger
                WHERE LOWER(TRIM(short_name)) = ?
+                  OR LOWER(TRIM(arranger_name)) = ?
                LIMIT 1`,
+              arrangerKey,
               arrangerKey
             );
 
-            if (arrangerRows.length) {
-              arrangerId = toPlainId(arrangerRows[0].id);
+            if (exactRows.length) {
+              const rawId = Number(exactRows[0].id);
+              const rawParent = Number(exactRows[0].parent_id) || 0;
+              arrangerId =
+                rawParent !== 0
+                  ? await resolveRootArranger(tx, rawId, rawParent)
+                  : rawId;
+              if (arrangerId !== rawId) resolvedToParent = true;
             } else {
-              // MySQL-safe insert (no RETURNING)
-              await tx.$executeRawUnsafe(
-                `INSERT INTO master_arranger (arranger_name, short_name)
-                 VALUES (?, ?)`,
-                arrangerName,
-                arrangerName
-              );
-              const idRows = await tx.$queryRawUnsafe(
-                `SELECT LAST_INSERT_ID() AS id`
-              );
-              arrangerId = toPlainId(idRows[0].id);
-              arrangerCreated = true;
-              counters.newArrangersCreated++;
+              /* 3b: fuzzy match against loaded list */
+              const fuzzy = findBestArrangerMatch(arrangerName);
+
+              if (fuzzy) {
+                const rawId = Number(fuzzy.arranger.id);
+                const rawParent = Number(fuzzy.arranger.parent_id) || 0;
+                arrangerId =
+                  rawParent !== 0
+                    ? await resolveRootArranger(tx, rawId, rawParent)
+                    : rawId;
+                fuzzyMatched = true;
+                if (arrangerId !== rawId) resolvedToParent = true;
+                counters.fuzzyMatchedArrangers++;
+              } else {
+                /* 3c: create new arranger */
+                await tx.$executeRawUnsafe(
+                  `INSERT INTO master_arranger (arranger_name, short_name)
+                   VALUES (?, ?)`,
+                  arrangerName,
+                  arrangerName
+                );
+                const idRows = await tx.$queryRawUnsafe(
+                  `SELECT LAST_INSERT_ID() AS id`
+                );
+                arrangerId = toPlainId(idRows[0].id);
+                arrangerCreated = true;
+                counters.newArrangersCreated++;
+
+                /* Append so later items in this request can
+                   fuzzy-match against it. */
+                existingArrangers.push({
+                  id: arrangerId,
+                  short_name: arrangerName,
+                  arranger_name: arrangerName,
+                  parent_id: 0
+                });
+              }
             }
 
+            if (resolvedToParent) counters.resolvedToParentArranger++;
             arrangerCache.set(arrangerKey, arrangerId);
           }
 
-          // ─── Step 4: check issuer_arranger pair ───────────────────
+          /* ─── Step 4: check issuer_arranger pair ───────────── */
           const pairRows = await tx.$queryRawUnsafe(
             `SELECT issuer_id, arranger_id FROM issuer_arranger
              WHERE issuer_id = ? AND arranger_id = ?
@@ -1939,12 +2143,14 @@ app.post('/upload-arrangers', async (req, res) => {
               issuerId,
               arrangerId,
               status: 'already_exists',
-              reason: 'issuer_arranger mapping already exists — skipped'
+              reason: 'issuer_arranger mapping already exists — skipped',
+              fuzzyMatched,
+              resolvedToParent
             });
-            return;               // ← was `continue;`
+            return;
           }
 
-          // ─── Step 5: insert the new pair ──────────────────────────
+          /* ─── Step 5: insert the new pair ──────────────────── */
           await tx.$executeRawUnsafe(
             `INSERT INTO issuer_arranger (issuer_id, arranger_id)
              VALUES (?, ?)`,
@@ -1960,7 +2166,9 @@ app.post('/upload-arrangers', async (req, res) => {
             issuerId,
             arrangerId,
             status: 'inserted',
-            arrangerCreated
+            arrangerCreated,
+            fuzzyMatched,
+            resolvedToParent
           });
         } catch (itemErr) {
           counters.errors++;
@@ -1969,7 +2177,8 @@ app.post('/upload-arrangers', async (req, res) => {
             isin,
             arranger: arrangerName,
             status: 'error',
-            reason: itemErr.message || 'Unknown error while processing this row'
+            reason:
+              itemErr.message || 'Unknown error while processing this row'
           });
         }
       });
@@ -1983,7 +2192,9 @@ app.post('/upload-arrangers', async (req, res) => {
       message:
         `Processed ${counters.totalReceived} row(s): ` +
         `${counters.inserted} inserted, ${counters.alreadyExists} already existed, ` +
-        `${counters.skippedNull} skipped (null), ${counters.errors} error(s)`,
+        `${counters.skippedNull} skipped (null), ${counters.errors} error(s), ` +
+        `${counters.fuzzyMatchedArrangers} fuzzy-matched, ` +
+        `${counters.resolvedToParentArranger} resolved-to-parent`,
       data: {
         summary: {
           totalReceived: counters.totalReceived,
@@ -1992,6 +2203,8 @@ app.post('/upload-arrangers', async (req, res) => {
           skippedNull: counters.skippedNull,
           errors: counters.errors,
           newArrangersCreated: counters.newArrangersCreated,
+          fuzzyMatchedArrangers: counters.fuzzyMatchedArrangers,
+          resolvedToParentArranger: counters.resolvedToParentArranger,
           distinctIsins: seenIsins.size,
           distinctArrangers: seenArrangers.size
         },
@@ -2010,11 +2223,24 @@ app.post('/upload-arrangers', async (req, res) => {
   }
 });
 //THIRD
+/* ─────────────────────────────────────────────────────────────
+   POST /upload-trustees
+   Body: [{ isin, trustee }, ...]
+
+   Changes vs. original:
+     1. Resolve parent_id chain → new uploads re-attach to the
+        root trustee, never to a merged (child) trustee.
+     2. Fuzzy-match trustees before creating new rows.
+     3. Update in-memory existingTrustees when a new trustee is
+        created so later items in this request can match it.
+   ───────────────────────────────────────────────────────────── */
 app.post('/upload-trustees', async (req, res) => {
+  const TRUSTEE_FUZZY_THRESHOLD = 0.85;
+
   try {
     const items = req.body;
 
-    // ─── Step 0: validate body ─────────────────────────────────────────
+    // ─── Step 0: validate body ─────────────────────────────────────
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         success: false,
@@ -2029,25 +2255,72 @@ app.post('/upload-trustees', async (req, res) => {
       updated: 0,
       skippedNull: 0,
       errors: 0,
-      newTrusteesCreated: 0
+      newTrusteesCreated: 0,
+      fuzzyMatchedTrustees: 0,
+      resolvedToParentTrustee: 0
     };
 
-    const isinCache = new Map();      // "INE660A07RN7"              -> issuer_id | null
-    const trusteeCache = new Map();   // "catalyst trusteeship ltd" -> trustee_id
+    const isinCache = new Map();
+    const trusteeCache = new Map();
     const seenIsins = new Set();
-    const seenTrustees = new Map();   // lower(name) -> original name
+    const seenTrustees = new Map();
 
+    /* ─── Load existing trustees once for fuzzy matching ──────── */
+    const existingTrustees = await prisma.$queryRawUnsafe(
+      `SELECT id, short_name, trustee_name, parent_id
+       FROM master_trustee`
+    );
+
+    /* ─── Helper: walk parent_id chain up to the root ─────────── */
+    const resolveRootTrustee = async (tx, startId, startParentId) => {
+      let cursorId = Number(startId);
+      let parentId = Number(startParentId) || 0;
+      const visited = new Set();
+
+      while (parentId !== 0 && !visited.has(parentId)) {
+        visited.add(parentId);
+        const p = await tx.$queryRawUnsafe(
+          `SELECT id, parent_id FROM master_trustee WHERE id = ? LIMIT 1`,
+          parentId
+        );
+        if (!p.length) break;
+        cursorId = Number(p[0].id);
+        parentId = Number(p[0].parent_id) || 0;
+      }
+      return cursorId;
+    };
+
+    /* ─── Helper: fuzzy-match against loaded trustee list ─────── */
+    const findBestTrusteeMatch = (name) => {
+      let best = null;
+      let bestScore = 0;
+      for (const t of existingTrustees) {
+        const score = Math.max(
+          nameSimilarity(name, t.short_name),
+          nameSimilarity(name, t.trustee_name)
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          best = t;
+        }
+      }
+      return bestScore >= TRUSTEE_FUZZY_THRESHOLD
+        ? { trustee: best, score: bestScore }
+        : null;
+    };
+
+    /* ─── Per-item loop ───────────────────────────────────────── */
     for (let index = 0; index < items.length; index++) {
       await delay(20);
-      const item = items[index] && typeof items[index] === 'object' ? items[index] : {};
+      const item =
+        items[index] && typeof items[index] === 'object' ? items[index] : {};
       const rawIsin = item.isin;
       const rawTrustee = item.trustee;
 
-      console.log('processing index: ',index);
+      console.log('processing index: ', index);
 
       await prisma.$transaction(async (tx) => {
-
-        // ─── Step 1: null / empty check ────────────────────────────────
+        /* ─── Step 1: null / empty check ──────────────────────── */
         if (!isFilledString(rawIsin) || !isFilledString(rawTrustee)) {
           counters.skippedNull++;
           results.push({
@@ -2057,7 +2330,7 @@ app.post('/upload-trustees', async (req, res) => {
             status: 'skipped',
             reason: 'Skipped insertion due to null/empty isin or trustee'
           });
-          return;                              // ← was `continue;`
+          return;
         }
 
         const isin = rawIsin.trim().toUpperCase();
@@ -2068,7 +2341,7 @@ app.post('/upload-trustees', async (req, res) => {
         seenTrustees.set(trusteeKey, trusteeName);
 
         try {
-          // ─── Step 2: resolve issuer_id (case-insensitive) ────────────
+          /* ─── Step 2: resolve issuer_id ─────────────────────── */
           let issuerId;
           if (isinCache.has(isin)) {
             issuerId = isinCache.get(isin);
@@ -2092,44 +2365,81 @@ app.post('/upload-trustees', async (req, res) => {
               status: 'error',
               reason: `No issuer found for ISIN ${isin}`
             });
-            return;                            // ← was `continue;`
+            return;
           }
 
-          // ─── Step 3: resolve trustee_id, create if missing ───────────
+          /* ─── Step 3: resolve trustee_id ────────────────────── */
           let trusteeId;
           let trusteeCreated = false;
+          let fuzzyMatched = false;
+          let resolvedToParent = false;
 
           if (trusteeCache.has(trusteeKey)) {
             trusteeId = trusteeCache.get(trusteeKey);
           } else {
-            const trusteeRows = await tx.$queryRawUnsafe(
-              `SELECT id FROM master_trustee
+            /* 3a: exact match on short_name OR trustee_name */
+            const exactRows = await tx.$queryRawUnsafe(
+              `SELECT id, parent_id FROM master_trustee
                WHERE LOWER(TRIM(short_name)) = ?
+                  OR LOWER(TRIM(trustee_name)) = ?
                LIMIT 1`,
+              trusteeKey,
               trusteeKey
             );
 
-            if (trusteeRows.length) {
-              trusteeId = toPlainId(trusteeRows[0].id);
+            if (exactRows.length) {
+              const rawId = Number(exactRows[0].id);
+              const rawParent = Number(exactRows[0].parent_id) || 0;
+              trusteeId =
+                rawParent !== 0
+                  ? await resolveRootTrustee(tx, rawId, rawParent)
+                  : rawId;
+              if (trusteeId !== rawId) resolvedToParent = true;
             } else {
-              await tx.$executeRawUnsafe(
-                `INSERT INTO master_trustee (trustee_name, short_name)
-                 VALUES (?, ?)`,
-                trusteeName,
-                trusteeName
-              );
-              const idRows = await tx.$queryRawUnsafe(
-                `SELECT LAST_INSERT_ID() AS id`
-              );
-              trusteeId = toPlainId(idRows[0].id);
-              trusteeCreated = true;
-              counters.newTrusteesCreated++;
+              /* 3b: fuzzy match against loaded list */
+              const fuzzy = findBestTrusteeMatch(trusteeName);
+
+              if (fuzzy) {
+                const rawId = Number(fuzzy.trustee.id);
+                const rawParent = Number(fuzzy.trustee.parent_id) || 0;
+                trusteeId =
+                  rawParent !== 0
+                    ? await resolveRootTrustee(tx, rawId, rawParent)
+                    : rawId;
+                fuzzyMatched = true;
+                if (trusteeId !== rawId) resolvedToParent = true;
+                counters.fuzzyMatchedTrustees++;
+              } else {
+                /* 3c: create new trustee */
+                await tx.$executeRawUnsafe(
+                  `INSERT INTO master_trustee (trustee_name, short_name)
+                   VALUES (?, ?)`,
+                  trusteeName,
+                  trusteeName
+                );
+                const idRows = await tx.$queryRawUnsafe(
+                  `SELECT LAST_INSERT_ID() AS id`
+                );
+                trusteeId = toPlainId(idRows[0].id);
+                trusteeCreated = true;
+                counters.newTrusteesCreated++;
+
+                /* Append so later items in this request can
+                   fuzzy-match against it. */
+                existingTrustees.push({
+                  id: trusteeId,
+                  short_name: trusteeName,
+                  trustee_name: trusteeName,
+                  parent_id: 0
+                });
+              }
             }
 
+            if (resolvedToParent) counters.resolvedToParentTrustee++;
             trusteeCache.set(trusteeKey, trusteeId);
           }
 
-          // ─── Step 4: does this issuer already have trustee rows? ─────
+          /* ─── Step 4: does this issuer already have trustee rows? ── */
           const existingRows = await tx.$queryRawUnsafe(
             `SELECT issuer_id, trustee_id FROM issuer_trustee
              WHERE issuer_id = ?`,
@@ -2137,7 +2447,7 @@ app.post('/upload-trustees', async (req, res) => {
           );
 
           if (existingRows.length > 0) {
-            // ── Step 5a: replace trustee_id on every row for this issuer
+            /* ── Step 5a: replace trustee_id on every row ──────── */
             await tx.$executeRawUnsafe(
               `UPDATE issuer_trustee
                SET trustee_id = ?
@@ -2155,10 +2465,12 @@ app.post('/upload-trustees', async (req, res) => {
               trusteeId,
               rowsAffected: existingRows.length,
               status: 'updated',
-              trusteeCreated
+              trusteeCreated,
+              fuzzyMatched,
+              resolvedToParent
             });
           } else {
-            // ── Step 5b: no existing row → insert a new mapping
+            /* ── Step 5b: insert new mapping ───────────────────── */
             await tx.$executeRawUnsafe(
               `INSERT INTO issuer_trustee (trustee_id, issuer_id)
                VALUES (?, ?)`,
@@ -2174,7 +2486,9 @@ app.post('/upload-trustees', async (req, res) => {
               issuerId,
               trusteeId,
               status: 'inserted',
-              trusteeCreated
+              trusteeCreated,
+              fuzzyMatched,
+              resolvedToParent
             });
           }
         } catch (itemErr) {
@@ -2184,7 +2498,8 @@ app.post('/upload-trustees', async (req, res) => {
             isin,
             trustee: trusteeName,
             status: 'error',
-            reason: itemErr.message || 'Unknown error while processing this row'
+            reason:
+              itemErr.message || 'Unknown error while processing this row'
           });
         }
       });
@@ -2196,13 +2511,15 @@ app.post('/upload-trustees', async (req, res) => {
       (r) => r.status !== 'inserted' && r.status !== 'updated'
     );
 
-    // ─── Final response ────────────────────────────────────────────────
+    /* ─── Final response ─────────────────────────────────────────── */
     return res.status(200).json({
       success: true,
       message:
         `Processed ${counters.totalReceived} row(s): ` +
         `${counters.inserted} inserted, ${counters.updated} updated, ` +
-        `${counters.skippedNull} skipped (null), ${counters.errors} error(s)`,
+        `${counters.skippedNull} skipped (null), ${counters.errors} error(s), ` +
+        `${counters.fuzzyMatchedTrustees} fuzzy-matched, ` +
+        `${counters.resolvedToParentTrustee} resolved-to-parent`,
       data: {
         summary: {
           totalReceived: counters.totalReceived,
@@ -2211,6 +2528,8 @@ app.post('/upload-trustees', async (req, res) => {
           skippedNull: counters.skippedNull,
           errors: counters.errors,
           newTrusteesCreated: counters.newTrusteesCreated,
+          fuzzyMatchedTrustees: counters.fuzzyMatchedTrustees,
+          resolvedToParentTrustee: counters.resolvedToParentTrustee,
           distinctIsins: seenIsins.size,
           distinctTrustees: seenTrustees.size
         },
@@ -2230,11 +2549,24 @@ app.post('/upload-trustees', async (req, res) => {
   }
 });
 //FOURTH
+/* ─────────────────────────────────────────────────────────────
+   POST /upload-registrars
+   Body: [{ isin, registrar }, ...]
+
+   Changes vs. original:
+     1. Resolve parent_id chain → new uploads re-attach to the
+        root registrar, never to a merged (child) registrar.
+     2. Fuzzy-match registrars before creating new rows.
+     3. Update in-memory existingRegistrars when a new registrar
+        is created so later items in this request can match it.
+   ───────────────────────────────────────────────────────────── */
 app.post('/upload-registrars', async (req, res) => {
+  const REGISTRAR_FUZZY_THRESHOLD = 0.85;
+
   try {
     const items = req.body;
 
-    // ─── Step 0: validate body ─────────────────────────────────────────
+    // ─── Step 0: validate body ─────────────────────────────────────
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         success: false,
@@ -2249,24 +2581,72 @@ app.post('/upload-registrars', async (req, res) => {
       updated: 0,
       skippedNull: 0,
       errors: 0,
-      newRegistrarsCreated: 0
+      newRegistrarsCreated: 0,
+      fuzzyMatchedRegistrars: 0,
+      resolvedToParentRegistrar: 0
     };
 
-    const isinCache = new Map();      // "INE660A07RN7"            -> issuer_id | null
-    const registrarCache = new Map(); // "link intime india pvt ltd" -> registrar_id
+    const isinCache = new Map();
+    const registrarCache = new Map();
     const seenIsins = new Set();
-    const seenRegistrars = new Map(); // lower(name) -> original name
+    const seenRegistrars = new Map();
 
+    /* ─── Load existing registrars once for fuzzy matching ────── */
+    const existingRegistrars = await prisma.$queryRawUnsafe(
+      `SELECT id, short_name, registrar_name, parent_id
+       FROM master_registrar`
+    );
+
+    /* ─── Helper: walk parent_id chain up to the root ─────────── */
+    const resolveRootRegistrar = async (tx, startId, startParentId) => {
+      let cursorId = Number(startId);
+      let parentId = Number(startParentId) || 0;
+      const visited = new Set();
+
+      while (parentId !== 0 && !visited.has(parentId)) {
+        visited.add(parentId);
+        const p = await tx.$queryRawUnsafe(
+          `SELECT id, parent_id FROM master_registrar WHERE id = ? LIMIT 1`,
+          parentId
+        );
+        if (!p.length) break;
+        cursorId = Number(p[0].id);
+        parentId = Number(p[0].parent_id) || 0;
+      }
+      return cursorId;
+    };
+
+    /* ─── Helper: fuzzy-match against loaded registrar list ───── */
+    const findBestRegistrarMatch = (name) => {
+      let best = null;
+      let bestScore = 0;
+      for (const r of existingRegistrars) {
+        const score = Math.max(
+          nameSimilarity(name, r.short_name),
+          nameSimilarity(name, r.registrar_name)
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          best = r;
+        }
+      }
+      return bestScore >= REGISTRAR_FUZZY_THRESHOLD
+        ? { registrar: best, score: bestScore }
+        : null;
+    };
+
+    /* ─── Per-item loop ───────────────────────────────────────── */
     for (let index = 0; index < items.length; index++) {
-      const item = items[index] && typeof items[index] === 'object' ? items[index] : {};
+      await delay(20);
+      const item =
+        items[index] && typeof items[index] === 'object' ? items[index] : {};
       const rawIsin = item.isin;
       const rawRegistrar = item.registrar;
 
-      console.log('processing index: ',index);
+      console.log('processing index: ', index);
 
       await prisma.$transaction(async (tx) => {
-
-        // ─── Step 1: null / empty check ────────────────────────────────
+        /* ─── Step 1: null / empty check ──────────────────────── */
         if (!isFilledString(rawIsin) || !isFilledString(rawRegistrar)) {
           counters.skippedNull++;
           results.push({
@@ -2276,7 +2656,7 @@ app.post('/upload-registrars', async (req, res) => {
             status: 'skipped',
             reason: 'Skipped insertion due to null/empty isin or registrar'
           });
-          return;                              // ← was `continue;`
+          return;
         }
 
         const isin = rawIsin.trim().toUpperCase();
@@ -2287,7 +2667,7 @@ app.post('/upload-registrars', async (req, res) => {
         seenRegistrars.set(registrarKey, registrarName);
 
         try {
-          // ─── Step 2: resolve issuer_id (case-insensitive) ────────────
+          /* ─── Step 2: resolve issuer_id ─────────────────────── */
           let issuerId;
           if (isinCache.has(isin)) {
             issuerId = isinCache.get(isin);
@@ -2311,44 +2691,81 @@ app.post('/upload-registrars', async (req, res) => {
               status: 'error',
               reason: `No issuer found for ISIN ${isin}`
             });
-            return;                            // ← was `continue;`
+            return;
           }
 
-          // ─── Step 3: resolve registrar_id, create if missing ─────────
+          /* ─── Step 3: resolve registrar_id ──────────────────── */
           let registrarId;
           let registrarCreated = false;
+          let fuzzyMatched = false;
+          let resolvedToParent = false;
 
           if (registrarCache.has(registrarKey)) {
             registrarId = registrarCache.get(registrarKey);
           } else {
-            const registrarRows = await tx.$queryRawUnsafe(
-              `SELECT id FROM master_registrar
+            /* 3a: exact match on short_name OR registrar_name */
+            const exactRows = await tx.$queryRawUnsafe(
+              `SELECT id, parent_id FROM master_registrar
                WHERE LOWER(TRIM(short_name)) = ?
+                  OR LOWER(TRIM(registrar_name)) = ?
                LIMIT 1`,
+              registrarKey,
               registrarKey
             );
 
-            if (registrarRows.length) {
-              registrarId = toPlainId(registrarRows[0].id);
+            if (exactRows.length) {
+              const rawId = Number(exactRows[0].id);
+              const rawParent = Number(exactRows[0].parent_id) || 0;
+              registrarId =
+                rawParent !== 0
+                  ? await resolveRootRegistrar(tx, rawId, rawParent)
+                  : rawId;
+              if (registrarId !== rawId) resolvedToParent = true;
             } else {
-              await tx.$executeRawUnsafe(
-                `INSERT INTO master_registrar (registrar_name, short_name)
-                 VALUES (?, ?)`,
-                registrarName,
-                registrarName
-              );
-              const idRows = await tx.$queryRawUnsafe(
-                `SELECT LAST_INSERT_ID() AS id`
-              );
-              registrarId = toPlainId(idRows[0].id);
-              registrarCreated = true;
-              counters.newRegistrarsCreated++;
+              /* 3b: fuzzy match against loaded list */
+              const fuzzy = findBestRegistrarMatch(registrarName);
+
+              if (fuzzy) {
+                const rawId = Number(fuzzy.registrar.id);
+                const rawParent = Number(fuzzy.registrar.parent_id) || 0;
+                registrarId =
+                  rawParent !== 0
+                    ? await resolveRootRegistrar(tx, rawId, rawParent)
+                    : rawId;
+                fuzzyMatched = true;
+                if (registrarId !== rawId) resolvedToParent = true;
+                counters.fuzzyMatchedRegistrars++;
+              } else {
+                /* 3c: create new registrar */
+                await tx.$executeRawUnsafe(
+                  `INSERT INTO master_registrar (registrar_name, short_name)
+                   VALUES (?, ?)`,
+                  registrarName,
+                  registrarName
+                );
+                const idRows = await tx.$queryRawUnsafe(
+                  `SELECT LAST_INSERT_ID() AS id`
+                );
+                registrarId = toPlainId(idRows[0].id);
+                registrarCreated = true;
+                counters.newRegistrarsCreated++;
+
+                /* Append so later items in this request can
+                   fuzzy-match against it. */
+                existingRegistrars.push({
+                  id: registrarId,
+                  short_name: registrarName,
+                  registrar_name: registrarName,
+                  parent_id: 0
+                });
+              }
             }
 
+            if (resolvedToParent) counters.resolvedToParentRegistrar++;
             registrarCache.set(registrarKey, registrarId);
           }
 
-          // ─── Step 4: does this issuer already have registrar rows? ───
+          /* ─── Step 4: does this issuer already have registrar rows? ── */
           const existingRows = await tx.$queryRawUnsafe(
             `SELECT issuer_id, registrar_id FROM issuer_registrar
              WHERE issuer_id = ?`,
@@ -2356,7 +2773,7 @@ app.post('/upload-registrars', async (req, res) => {
           );
 
           if (existingRows.length > 0) {
-            // ── Step 5a: replace registrar_id on every row for this issuer
+            /* ── Step 5a: replace registrar_id on every row ────── */
             await tx.$executeRawUnsafe(
               `UPDATE issuer_registrar
                SET registrar_id = ?
@@ -2374,10 +2791,12 @@ app.post('/upload-registrars', async (req, res) => {
               registrarId,
               rowsAffected: existingRows.length,
               status: 'updated',
-              registrarCreated
+              registrarCreated,
+              fuzzyMatched,
+              resolvedToParent
             });
           } else {
-            // ── Step 5b: no existing row → insert a new mapping
+            /* ── Step 5b: insert new mapping ───────────────────── */
             await tx.$executeRawUnsafe(
               `INSERT INTO issuer_registrar (registrar_id, issuer_id)
                VALUES (?, ?)`,
@@ -2393,7 +2812,9 @@ app.post('/upload-registrars', async (req, res) => {
               issuerId,
               registrarId,
               status: 'inserted',
-              registrarCreated
+              registrarCreated,
+              fuzzyMatched,
+              resolvedToParent
             });
           }
         } catch (itemErr) {
@@ -2403,7 +2824,8 @@ app.post('/upload-registrars', async (req, res) => {
             isin,
             registrar: registrarName,
             status: 'error',
-            reason: itemErr.message || 'Unknown error while processing this row'
+            reason:
+              itemErr.message || 'Unknown error while processing this row'
           });
         }
       });
@@ -2415,13 +2837,15 @@ app.post('/upload-registrars', async (req, res) => {
       (r) => r.status !== 'inserted' && r.status !== 'updated'
     );
 
-    // ─── Final response ────────────────────────────────────────────────
+    /* ─── Final response ─────────────────────────────────────────── */
     return res.status(200).json({
       success: true,
       message:
         `Processed ${counters.totalReceived} row(s): ` +
         `${counters.inserted} inserted, ${counters.updated} updated, ` +
-        `${counters.skippedNull} skipped (null), ${counters.errors} error(s)`,
+        `${counters.skippedNull} skipped (null), ${counters.errors} error(s), ` +
+        `${counters.fuzzyMatchedRegistrars} fuzzy-matched, ` +
+        `${counters.resolvedToParentRegistrar} resolved-to-parent`,
       data: {
         summary: {
           totalReceived: counters.totalReceived,
@@ -2430,6 +2854,8 @@ app.post('/upload-registrars', async (req, res) => {
           skippedNull: counters.skippedNull,
           errors: counters.errors,
           newRegistrarsCreated: counters.newRegistrarsCreated,
+          fuzzyMatchedRegistrars: counters.fuzzyMatchedRegistrars,
+          resolvedToParentRegistrar: counters.resolvedToParentRegistrar,
           distinctIsins: seenIsins.size,
           distinctRegistrars: seenRegistrars.size
         },
